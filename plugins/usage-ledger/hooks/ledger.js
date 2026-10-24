@@ -15,6 +15,19 @@ export const MAX_REQUESTS = 5000
 /** A transcript (main or subagent) larger than this is not read back ($.fs.read refuses over 4 MiB). */
 export const MAX_TRANSCRIPT_BYTES = 4 * 1024 * 1024
 
+/**
+ * The folder of `<config>/projects/` Claude Code keeps a session's transcripts in, named after
+ * the session's first working directory: every character but an ASCII letter or digit as `-`
+ * (`/home/me/app` -> `-home-me-app`, `C:\\work\\app` -> `C--work-app`).
+ */
+export const projectFolderOf = (dir) => String(dir).replace(/[^a-zA-Z0-9]/g, '-')
+
+/** Path parts joined with `/` (accepted on Windows too), no separator doubled. */
+export const joinPath = (...parts) => parts.map((p, i) => (i === 0 ? String(p).replace(/[\\/]+$/, '') : String(p).replace(/^[\\/]+|[\\/]+$/g, ''))).join('/')
+
+/** A subagent's transcript, beside the main one: `<main without .jsonl>/subagents/agent-<agentId>.jsonl`. */
+export const subagentTranscriptOf = (main, agentId) => joinPath(String(main).replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`)
+
 /** Always shown beside a weighted figure. */
 export const ESTIMATE_NOTE = '*重みは推計。サブスクの計算式は非公開'
 

@@ -2,14 +2,19 @@
 // message id and the exact 5m / 1h split of its cache writes. The live tally (turn.step) is a
 // provisional figure until then.
 //
-// A subagent is read back once, when it finishes (classic.SubagentStop). The main thread is read
-// back at the end of each main turn (classic.Stop) and before [書き出す]; its transcript path
-// comes from the classic hooks (register.js keeps it in $.state `transcriptPath`). Where those
-// hooks do not run, or the file is over MAX_TRANSCRIPT_BYTES or cannot be read, the live values
-// stay and $.state `mainSource` says why.
+// A subagent is read back when its run ends (turn.complete with its agentId). The main thread is
+// read back at the end of each main turn (turn.complete) and before [書き出す]. No event an
+// installed mod is sure to hear carries the transcripts' paths (the classic hooks that did are not
+// passed to installed mods everywhere), so they are found where Claude Code keeps them: the main
+// transcript is `<sessionId>.jsonl` in a folder of `<config>/projects/` named after the session's
+// first working directory (ledger.js projectFolderOf), and a subagent's is
+// `<sessionId>/subagents/agent-<agentId>.jsonl` beside it (subagentTranscriptOf). `<config>` is
+// CLAUDE_CONFIG_DIR, else `.claude` in the home folder. The main path found is kept in $.state
+// `transcriptPath`. Where it is not found, the file is over MAX_TRANSCRIPT_BYTES or it cannot be
+// read, the live values stay and $.state `mainSource` says why.
 
 import { parseThread } from './aggregate.js'
-import { MAX_TRANSCRIPT_BYTES, parseJsonl, replaceThread, mergeMain, transcriptRequests } from './ledger.js'
+import { MAX_TRANSCRIPT_BYTES, parseJsonl, replaceThread, mergeMain, transcriptRequests, projectFolderOf, subagentTranscriptOf, joinPath } from './ledger.js'
 import { update } from 'claude-code'
 
 // The state this file reads and writes (declared in types/index.d.ts)
@@ -36,13 +41,67 @@ async function readTranscript($, path, thread) {
   return { requests: transcriptRequests(parseThread(parseJsonl(text)).requests, thread) }
 }
 
-/** Keeps the main transcript's path from a classic hook's input; a subagent's event is skipped. */
-export async function notePath($, e) {
-  if (e?.agent_id) return
-  const path = e?.transcript_path
-  if (typeof path !== 'string' || path === '') return
-  const { value } = await $.state.get(TRANSCRIPT)
-  if (value !== path) await $.state.set(TRANSCRIPT, path)
+// Session ids whose project folders were all looked through in this load, so a transcript that
+// is nowhere (a session that keeps none) is not looked for in every folder at each turn's end
+const scanned = new Set()
+
+// `<config>/projects`, or null when neither CLAUDE_CONFIG_DIR nor a home folder is set
+async function projectsDir($) {
+  const config = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (config) return joinPath(config, 'projects')
+  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME'))
+  return home ? joinPath(home, '.claude', 'projects') : null
+}
+
+/**
+ * The main transcript's path, kept in $.state `transcriptPath` once found: the kept one while it
+ * is this session's and is there; else `<sessionId>.jsonl` in the folder named after the session
+ * root or the working directory; else (with `scan`, once per session id in a load) in any project
+ * folder (a long path's folder name is shortened, and the session may have moved). Not found, the
+ * root's folder is kept as where it will be (a new session writes it with its first turn), so the
+ * pane says the read-back waits for a turn's end. Returns the path, or null when no folder is known.
+ */
+export async function findMainTranscript($, { scan = false } = {}) {
+  const sid = await $.session.id()
+  const file = sid + '.jsonl'
+  const { value: kept } = await $.state.get(TRANSCRIPT)
+  const isOwn = typeof kept === 'string' && kept.split(/[\\/]/).at(-1) === file
+  if (isOwn && (await $.fs.exists(kept))) return kept
+  const dir = await projectsDir($)
+  if (dir === null) return isOwn ? kept : null
+  const folders = []
+  for (const where of [await $.session.root(), await $.session.cwd()]) {
+    const name = typeof where === 'string' && where !== '' ? projectFolderOf(where) : ''
+    if (name !== '' && !folders.includes(name)) folders.push(name)
+  }
+  const keep = async (path) => {
+    if (kept !== path) await $.state.set(TRANSCRIPT, path)
+    return path
+  }
+  for (const name of folders) {
+    const path = joinPath(dir, name, file)
+    if (await $.fs.exists(path)) return keep(path)
+  }
+  if (scan && !scanned.has(sid)) {
+    scanned.add(sid)
+    let entries = []
+    try {
+      entries = await $.fs.list(dir)
+    } catch {}
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (entry?.kind !== 'dir' || folders.includes(entry.name)) continue
+      const path = joinPath(dir, entry.name, file)
+      if (await $.fs.exists(path)) return keep(path)
+    }
+  }
+  if (isOwn) return kept
+  return folders.length > 0 ? keep(joinPath(dir, folders[0], file)) : null
+}
+
+/** A subagent's transcript path, beside the main one; null while the main one is not known. */
+export async function findSubagentTranscript($, agentId) {
+  const main = await findMainTranscript($)
+  return typeof main === 'string' ? subagentTranscriptOf(main, agentId) : null
 }
 
 /** A finished subagent: its live requests replaced by its transcript's (left when unreadable). */
@@ -60,7 +119,10 @@ export async function backfillSubagent($, agentId, path) {
  * Returns whether it was read back.
  */
 export async function backfillMain($) {
-  const { value: path } = await $.state.get(TRANSCRIPT)
+  let path = null
+  try {
+    path = await findMainTranscript($, { scan: true })
+  } catch {}
   const got = await readTranscript($, path, 'main')
   const { value: prev } = await $.state.get(MAIN_SOURCE)
   if (got.requests && got.requests.length > 0) {

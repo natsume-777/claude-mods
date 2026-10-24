@@ -1,8 +1,8 @@
 // Shows where the session's tokens go and when a fresh session would be cheaper.
 //
 // register.js  the events: each model request (turn.step) into $.state, which subagent is
-//              which ($.agent.list, classic.SubagentStart, the Agent tool's result), the main
-//              transcript's path and when to read threads back from their transcripts, the
+//              which ($.agent.list, the Agent tool's result), when to read threads back from
+//              their transcripts (turn.complete), the
 //              handoff marker in a new session's first prompt, the timers, /usage-ledger's
 //              registration
 // backfill.js  reading a thread's requests back from its transcript
@@ -17,11 +17,14 @@
 // press-guard.js  runs a pane press again that did not reach its Button (pure)
 //
 // The transcripts are the source of truth. turn.step's live values are provisional ("速報値"):
-// a subagent's are replaced by its transcript when it finishes, the main thread's at the end of
-// each main turn (classic.Stop) and before [書き出す], which also brings in the main requests
-// made before the module loaded. Where the classic hooks do not run (an organisation manages
-// Claude Code), or the main transcript is over 4 MiB or unreadable, counting starts when the
-// module first loads ("集計開始") and the main thread stays live, labelled as such.
+// a subagent's are replaced by its transcript when its run ends, the main thread's at the end of
+// each main turn and before [書き出す], which also brings in the main requests made before the
+// module loaded. The transcripts are found where Claude Code keeps them (backfill.js). Where the
+// main one is not found, is over 4 MiB or is unreadable, counting starts when the module first
+// loads ("集計開始") and the main thread stays live, labelled as such.
+//
+// No hook here is on a classic.* event: where a built-in plugin sits outermost (an organisation
+// manages Claude Code) those are not passed to installed mods.
 
 import { normalizeStep, contextOf } from './aggregate.js'
 import {
@@ -36,7 +39,7 @@ import {
   assumed,
 } from './ledger.js'
 import { registerPane } from './pane.js'
-import { notePath, backfillSubagent, backfillMain } from './backfill.js'
+import { findMainTranscript, findSubagentTranscript, backfillSubagent, backfillMain } from './backfill.js'
 import { update } from 'claude-code'
 
 // The state this file writes (declared in types/index.d.ts)
@@ -83,6 +86,10 @@ export function register(on, options) {
     try {
       await mapAgents($)
     } catch {}
+    // Where the main transcript is (or will be, for a new session), so the pane can say so
+    try {
+      await findMainTranscript($)
+    } catch {}
     const { value: requests } = await $.state.get(REQUESTS)
     scheduleEdges($, requests ?? [], now)
     watcher?.cancel()
@@ -103,39 +110,31 @@ export function register(on, options) {
     return result
   })
 
-  // The main transcript's path, from the classic hooks that carry it on the main thread
-  on('classic.SessionStart', async ($, e, next) => {
+  // A subagent's run starts: which one it is, from $.agent.list() (once per subagent)
+  on('turn.start', async ($, e, next) => {
     try {
-      await notePath($, e)
+      if (typeof e.agentId === 'string' && !looked.has(e.agentId)) {
+        looked.add(e.agentId)
+        await mapAgents($)
+      }
     } catch {}
     return next(e)
-  }).catch(($, e, next) => next(e))
+  })
 
-  on('classic.UserPromptSubmit', async ($, e, next) => {
-    try {
-      await notePath($, e)
-    } catch {}
-    return next(e)
-  }).catch(($, e, next) => next(e))
-
-  // A main turn ended: the main thread's requests read back from its transcript
-  on('classic.Stop', async ($, e, next) => {
+  // A turn ended. On the main loop: the main thread's requests read back from its transcript.
+  // A subagent's run: its transcript has every request with the exact cache-write split, so its
+  // live tally is replaced by it (left as it is when the file is not there or too large)
+  on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     try {
-      if (!e.agent_id) {
-        await notePath($, e)
-        await readBackMain($)
+      if (e.agentId === undefined) await readBackMain($)
+      else {
+        await mapAgents($)
+        const path = await findSubagentTranscript($, e.agentId)
+        if (path !== null) await backfillSubagent($, e.agentId, path)
       }
     } catch {}
     return result
-  }).catch(($, e, next) => next(e))
-
-  // A subagent starts: its type
-  on('classic.SubagentStart', async ($, e, next) => {
-    try {
-      await noteThread($, e.agent_id, { agentType: e.agent_type })
-    } catch {}
-    return next(e)
   })
 
   // The Agent tool: its description and type, by the agentId its result names
@@ -149,17 +148,6 @@ export function register(on, options) {
           description: typeof e.description === 'string' ? e.description : undefined,
         })
       }
-    } catch {}
-    return result
-  })
-
-  // A subagent finished: its transcript has every request with the exact cache-write split,
-  // so its live tally is replaced by it (left as it is when the file is too large to read)
-  on('classic.SubagentStop', async ($, e, next) => {
-    const result = await next(e)
-    try {
-      await noteThread($, e.agent_id, { agentType: e.agent_type })
-      if (typeof e.agent_id === 'string') await backfillSubagent($, e.agent_id, e.agent_transcript_path)
     } catch {}
     return result
   })
