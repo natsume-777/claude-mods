@@ -27,6 +27,8 @@ let cardAt = null
 let cardPending = null
 // A read of the card put off by the throttle, kept so a final session.end can stop it
 let cardLater = null
+// The read after a /clear or /resume (session.end), kept so a later end can stop it
+let switchLater = null
 // The reading drawn: own, or the stored one when that is newer
 let shown = null
 // Refreshes the countdowns; kept so a later session.start or session.end can stop it
@@ -43,6 +45,10 @@ let logWarned = false
 
 // session.end reasons after which the session is gone; /clear, /resume and logout keep it running
 const FINAL_REASONS = ['prompt_input_exit', 'other']
+// session.end reasons after which the process goes on with another conversation
+const SWITCH_REASONS = ['clear', 'resume']
+// How long after such an end the figures are read again
+const AFTER_SWITCH_MS = 1_000
 const TICK_MS = 60_000
 // The $.store key holding the newest reading any session made
 const STORE_KEY = 'rateLimits'
@@ -110,21 +116,25 @@ export function register(on, options) {
     return next(e)
   })
 
+  // A final end stops the timers. /clear and /resume end the conversation while the process goes
+  // on under another: session.measure reports the new context only after the next turn, so the
+  // figures are read again once the new conversation is in place (AFTER_SWITCH_MS). A compaction
+  // or a fork raises no event an installed mod is sure to hear (the classic SessionStart is not
+  // passed to installed mods everywhere); the ticker reads them within TICK_MS.
   on('session.end', async ($, e, next) => {
     if (FINAL_REASONS.includes(e.reason)) {
       ticker?.cancel()
       cardLater?.cancel()
       cardLater = null
+      switchLater?.cancel()
+      switchLater = null
+    } else if (SWITCH_REASONS.includes(e.reason)) {
+      switchLater?.cancel()
+      switchLater = $.clock.after(AFTER_SWITCH_MS, () => {
+        switchLater = null
+        void refresh($)
+      })
     }
-    return next(e)
-  })
-
-  // session.measure reports a changed context only after the next turn, so read it now
-  on('classic.SessionStart', { source: ['clear', 'resume', 'fork', 'compact'] }, async ($, e, next) => {
-    await readUsage($)
-    await readCard($)
-    await sync($)
-    $.ui.invalidate('ui.render')
     return next(e)
   })
 
