@@ -1,22 +1,19 @@
 // The guide that tells a Claude in a fresh session the board exists (pure: no $ here; register.js
-// hooks it up).
+// hooks it up). Both texts are handed to the model with the person's prompt as prompt.submit
+// `context` blocks, which the person does not see; the prompt itself is not touched.
 //
-// short  one fixed section added to the system prompt (prompt.compose). The text never holds a
-//        card, a count, a time or anything else of the session, so the prompt cache is not
-//        spent: it is the same string on every call.
-// full   short, plus a few lines on which tool to use for what, handed to the model with the
-//        person's message (additionalContext of the classic UserPromptSubmit; the message
-//        itself is not touched) on a turn whose message holds one of the keywords, and at
-//        most once in GUIDE_EVERY turns.
+// short  the fixed text below, handed over with the person's prompt whenever the model's
+//        conversation does not hold it: the first prompt of a session, and the first after
+//        /clear or a compaction (hasGuideIn). It never holds a card, a count, a time or anything
+//        else of the session, and once handed over it stays where it is in the conversation.
+// full   short, plus a few lines on which tool to use for what, on a turn whose message holds
+//        one of the keywords, and at most once in GUIDE_EVERY turns.
 // off    nothing added.
 //
 // The person sees the board as 「ホワイトボード」 (board.js BOARD_NAME); the texts say ボード, which
 // that name holds, and the keyword ボード matches it too (keywords match as parts of the message).
 
-/** The id of the system prompt section. */
-export const GUIDE_ID = 'whiteboard:guide'
-
-/** The section's text: fixed. Keep it to a sentence or two. */
+/** The guide's text: fixed. Keep it to a sentence or two. */
 export const GUIDE_SHORT =
   '作業ボード（mcp__whiteboard__*）があります。使う前に open_board で名前のボードにつなぐ。流れる手順・URL・状況はカードに残し、読むなら list_cards を titles_only か query で。使い方は ToolSearch で whiteboard を引く。'
 
@@ -43,22 +40,6 @@ export function keywordsOf(options) {
     .filter((w) => w !== '')
 }
 
-/** The section, built afresh (the same text every time). */
-export const guideSection = () => ({ id: GUIDE_ID, text: GUIDE_SHORT, scope: 'session' })
-
-/**
- * Appends the section to the end of `result.sections` (the list `next(e)` answered); the list
- * is left alone when the mode is off, the prompt is the one-line `bare` one, or the section is
- * already there.
- */
-export function withGuide(result, traits, mode) {
-  const sections = Array.isArray(result?.sections) ? result.sections : null
-  if (mode === 'off' || sections === null) return result
-  if (Array.isArray(traits) && traits.includes('bare')) return result
-  if (sections.some((s) => s?.id === GUIDE_ID)) return result
-  return { ...result, sections: [...sections, guideSection()] }
-}
-
 /**
  * The turns' counter of `full`. `next(prompt)` is called for each message the person sends and
  * answers the lines to hand over, or '' for none: the message must hold a keyword (any case),
@@ -76,4 +57,47 @@ export function makeGuideTurns(keywords) {
     last = turn
     return lines
   }
+}
+
+// ---- The model's conversation, looked at (register.js lookConversation)
+
+/**
+ * Whether the conversation (`$.session.messages({ as: 'api' })`) holds the guide's text in a
+ * user message: handed over earlier and not yet compacted away or cleared.
+ */
+export const hasGuideIn = (messages) =>
+  Array.isArray(messages) &&
+  messages.some((m) => m?.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.includes(GUIDE_SHORT)))
+
+// How much of the first answer stands for the conversation's start
+const HEAD_CHARS = 200
+
+/**
+ * What stands for the start of the conversation: the first assistant message's text, its tool
+ * calls' ids and its thinking's signatures, cut short; null when no answer is in it yet. The
+ * engine puts a user message's reminders into user messages, never into an answer, so this stays
+ * the same until the start is replaced (a compaction) or the conversation starts over.
+ */
+export function headOf(messages) {
+  if (!Array.isArray(messages)) return null
+  const first = messages.find((m) => m?.role === 'assistant')
+  if (!first) return null
+  const blocks = Array.isArray(first.content) ? first.content : []
+  const part = (b) =>
+    b?.type === 'text' ? String(b.text ?? '') : b?.type === 'tool_use' ? 'tool:' + String(b.id ?? '') : b?.type === 'thinking' ? 'th:' + String(b.signature ?? '').slice(0, 40) : ''
+  return blocks.map(part).join('|').slice(0, HEAD_CHARS)
+}
+
+/**
+ * The `look` state value after a look at the conversation of the session `owner`: its head now,
+ * and whether a compaction waits for the board's table of contents. A compaction is a start that
+ * changed while the conversation goes on (not empty); it stays waiting until the prompt that
+ * takes it clears it. An empty conversation (a fresh one, after /clear) starts over.
+ */
+export function lookAfter(value, owner, messages) {
+  const prev = value != null && typeof value === 'object' && value.owner === owner ? value : null
+  if (!Array.isArray(messages) || messages.length === 0) return { owner, head: null, compacted: false }
+  const head = headOf(messages)
+  const replaced = prev !== null && typeof prev.head === 'string' && head !== prev.head
+  return { owner, head, compacted: prev?.compacted === true || replaced }
 }

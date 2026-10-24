@@ -11,17 +11,18 @@
 
 import { sameContent } from './board.js'
 
-// The `source` of a classic UserPromptSubmit that counts as the person's own prompt: the composer
-// (`user`), an SDK host's turn (`sdk`), or none (older payloads). Whether the desktop app sends
-// `sdk` for the person's prompts is not verified; it is accepted so that they count if it does.
-const PERSON_SOURCES = new Set(['user', 'sdk'])
+// The origins of a prompt.submit that count as the person's own prompt: the composer, the Remote
+// Control bridge (a phone or web client), and an SDK host's turn. A prompt the person does not see
+// as typed (`isMeta`) never counts. Whether the desktop app's prompts arrive as `composer` or `sdk`
+// is not verified; both are accepted so that they count either way.
+const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 
 /**
- * Whether a classic UserPromptSubmit is the person's own prompt (not a wake-up, a notification or
- * an enqueue pass). One rule for every use: the turns of the marks, the first request kept for the
- * meta, and the guide's lines.
+ * Whether a prompt.submit is the person's own prompt (not a notification, a peer's message, a
+ * schedule or a plugin's). One rule for every use: the turns of the marks, the first request kept
+ * for the meta, and the guide. An input without an origin (none the engine raises) counts.
  */
-export const isPersonPrompt = (e) => e != null && (e.source === undefined || PERSON_SOURCES.has(e.source))
+export const isPersonPrompt = (e) => e != null && e.isMeta !== true && (e.origin == null || PERSON_ORIGINS.has(e.origin.kind))
 
 const isTurn = (n) => Number.isSafeInteger(n) && n > 0
 

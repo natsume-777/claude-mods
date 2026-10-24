@@ -61,7 +61,7 @@ declare module 'claude-code' {
       boards: { owner: string; rows: WhiteboardBoardRow[]; bytes: number; sig: string }
       /** The session root as the session `owner` first saw it: its last folder and the hash of its full path (null when empty). Kept for the session's life, so a moved working folder does not move the boards to another project. Never stored. */
       root: { owner: string; name: string; hash: string | null }
-      /** What the session `owner` is about: the title the app gives it, and the person's first request (60 characters at most); null when not known. The board's meta keeps it as `lastTitle`. Never stored. */
+      /** What the session `owner` is about: the title the app gave it (kept by earlier versions; no longer taken), and the person's first request (60 characters at most); null when not known. The board's meta keeps it as `lastTitle`. Never stored. */
       about: { owner: string; title: string | null; firstPrompt: string | null }
       /**
        * The pane's own state: the board opened in the list (an id, '' for none), whether the list of the other boards is shown below the cards,
@@ -86,6 +86,8 @@ declare module 'claude-code' {
       turn: { owner: string; n: number }
       /** The cards the tools changed in the turn `turn` of the session `owner`, by id: new to the board, or changed with the lines added and removed. Shown only while `turn` is the current one. Never stored. */
       recent: { owner: string; turn: number; cards: Record<string, WhiteboardRecentMark> }
+      /** The last look at the model's conversation of the session `owner`: `head` what stands for its start (null while it holds no answer), `compacted` true from a compaction (its start replaced) until the person's next prompt hands over the board's table of contents. Never stored. */
+      look: { owner: string; head: string | null; compacted: boolean }
     }
   }
 }

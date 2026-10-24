@@ -9,9 +9,8 @@
 //                  the board's name (Claude gives it, the person may change it), a hash of the
 //                  session root's full path it was made under (rootHashOf; the path itself is not
 //                  kept) with that root's last folder, when it was made and last written, its card
-//                  count, the title of the session that wrote it last (with that session's id,
-//                  `lastSid`, so a title the app gives that session later replaces its own title
-//                  only), and `old` for a board moved from a read-only 0.10.0 board. A board is listed when its meta is there.
+//                  count, the title of the session that wrote it last (its first request in 「」
+//                  when no title is known; with that session's id, `lastSid`), and `old` for a board moved from a read-only 0.10.0 board. A board is listed when its meta is there.
 // A session's attachment is `attach:<sessionId>` ({ board, at }): the same session opened again is
 // still attached. A new session is attached to nothing. Several sessions may be attached to one board.
 //

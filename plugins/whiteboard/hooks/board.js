@@ -589,7 +589,7 @@ export function applyList(cards, input = {}, { rev = 0, notice = '', now, staleH
 export const COMPACTION_NOTE = { chars: 1500, minTitle: 8 }
 
 /**
- * The text added to the summary of a compaction, so the model still knows the board and what is on
+ * The text handed to the model with the person's first prompt after a compaction, so it still knows the board and what is on
  * it: a first line, then `- id: title` for each card in the pane's order (pinned first, marked
  * （固定）). Titles only; they are cut shorter, all alike, until the whole fits COMPACTION_NOTE.chars.
  * `name` is the board's name, which the first line gives (the session is attached to it). At most
@@ -610,14 +610,6 @@ export function compactionNote(cards, { name = '', maxCards } = {}) {
   }
   return text
 }
-
-/**
- * Whether a `session.append` row is the summary a compaction leaves, as opposed to its boundary
- * marker: a user row a request carries (the boundary is a `system` notice that no request carries),
- * in the main conversation, with its blocks as a list.
- */
-export const isCompactionSummary = (e) =>
-  e != null && e.door === 'compaction' && e.agentId === undefined && e.message?.type === 'user' && e.message?.role === 'user' && Array.isArray(e.message?.content)
 
 // ---- The band
 

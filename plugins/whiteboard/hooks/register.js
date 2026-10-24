@@ -58,7 +58,6 @@ import {
   trackPrev,
   removedAfter,
   compactionNote,
-  isCompactionSummary,
   bandCard,
   BOARD_NAME,
   clockOf,
@@ -70,7 +69,7 @@ import { NOT_ATTACHED, CHANGED_MEANWHILE, listBoardsText, attachedText, alreadyT
 import { TOOLS, toolsFor, BOARD_TOOLS } from './tools.js'
 import { NO_VIEW, attachedOf, viewOf, boardsOf, rootValueOf, aboutOf } from './view-state.js'
 import { makeQueue } from './store.js'
-import { guideModeOf, keywordsOf, withGuide, makeGuideTurns } from './guide.js'
+import { GUIDE_SHORT, guideModeOf, keywordsOf, makeGuideTurns, lookAfter, hasGuideIn } from './guide.js'
 import { PANE_ID, widthOf, drawPane, drawBand } from './pane.js'
 import { isPersonPrompt, readTurn, turnAfter, markWrite, shownMarks, marksOf, seedMarks, markedCount } from './recent.js'
 import { paletteOf, shapesOn } from './style.js'
@@ -90,6 +89,7 @@ const ABOUT = { plugin: 'whiteboard', key: 'about' }
 const VIEW = { plugin: 'whiteboard', key: 'view' }
 const TURN = { plugin: 'whiteboard', key: 'turn' }
 const RECENT = { plugin: 'whiteboard', key: 'recent' }
+const LOOK = { plugin: 'whiteboard', key: 'look' }
 
 // The cards and the attachments have a queue (the tools, an attach, the start's move and load);
 // the list of boards has one of its own, so a tool never waits on it; the small state values
@@ -131,37 +131,20 @@ async function rootForDrawing($) {
   }
 }
 
-// The session's title and the person's first request, kept in $.state (they outlive a hot reload
-// there): the title from the classic SessionStart and each UserPromptSubmit, the first request once
+// The person's first request, kept in $.state (it outlives a hot reload there), from the first
+// prompt.submit of theirs that is not a slash command. The session's title is no longer taken:
+// the events that carried it (the classic SessionStart and UserPromptSubmit) are not passed to
+// installed mods everywhere, and no other event or $ call gives it. A title an earlier version
+// kept in the state is still used.
 async function noteAbout($, e) {
   try {
+    if (e?.command !== undefined || !isText(e?.text)) return
     const me = await $.session.id()
     const about = aboutOf((await $.state.get(ABOUT)).value, me)
-    let { title, firstPrompt } = about
-    if (isText(e?.session_title)) title = promptLine(e.session_title) || title
-    if (e?.hook_event_name !== 'SessionStart' && isPersonPrompt(e) && firstPrompt === null && isText(e?.prompt)) firstPrompt = promptLine(e.prompt) || null
-    if (title !== about.title || firstPrompt !== about.firstPrompt) await $.state.set(ABOUT, { owner: me, title, firstPrompt })
-    // A new title (the app names a session after its first prompt, so the title often comes after
-    // the first card was written): the board this session wrote last takes it
-    if (title !== null && title !== about.title) await retitleBoard($, me, title)
+    if (about.firstPrompt !== null) return
+    const firstPrompt = promptLine(e.text) || null
+    if (firstPrompt !== null) await $.state.set(ABOUT, { owner: me, title: about.title, firstPrompt })
   } catch {}
-}
-
-// Puts the session's new title on the board it is attached to, when this session wrote that board
-// last (`lastSid`) under another title; another session's title is never written over. Only a
-// title that changed in the state comes here, so a prompt with the same title reads nothing.
-function retitleBoard($, me, title) {
-  return exclusive(async () => {
-    const att = await attachmentOf($, me)
-    if (att === null || att.meta.lastSid !== me || att.meta.lastTitle === title) return
-    await $.store.set(metaKey(att.id), mergeMeta(att.meta, { lastTitle: title }))
-    // The list the pane holds takes it too, without reading the store again
-    await exclusiveBoards(async () => {
-      const { value } = await $.state.get(BOARDS)
-      if (value == null || !Array.isArray(value.rows) || !value.rows.some((r) => r?.id === att.id)) return
-      await $.state.set(BOARDS, { ...value, rows: value.rows.map((r) => (r?.id === att.id ? { ...r, lastTitle: title } : r)) })
-    })
-  })
 }
 
 // What the meta keeps of the session that wrote a board last: its title, else its first request
@@ -763,33 +746,76 @@ async function runTool($, tool, e) {
   }
 }
 
-// After a compaction the summary row gets one more text block at its end: the attached board's
-// table of contents (compactionNote), so the model still knows the board is there and what is on
-// it. Read from the store inside `exclusive`, as the tools read it. Every other row, a subagent's
-// included, goes on as it came; so does the summary when no board is attached, the board is empty
-// or anything here fails, so a compaction never depends on the board.
-async function withCompactionNote($, e) {
-  if (!isCompactionSummary(e)) return e
+// ---- What the model is handed with the person's prompt (prompt.submit's `context`)
+//
+// The model's conversation is read ($.session.messages as the next request is built from it) at
+// each of the person's prompts and at each main turn's end (guide.js lookAfter): whether the guide
+// is still in it, and whether its start was replaced since the last look (a compaction). The
+// state `look` keeps the last look and a compaction not yet followed by a prompt.
+
+// Whether the guide was handed over in this load, for when the conversation cannot be read
+let guidedInLoad = false
+
+// Looks at the conversation and keeps the look; null when it cannot be read
+async function lookConversation($) {
   try {
     const me = await $.session.id()
+    const messages = await $.session.messages({ as: 'api' })
+    if (!Array.isArray(messages)) return null
+    const value = lookAfter((await $.state.get(LOOK)).value, me, messages)
+    await $.state.set(LOOK, value)
+    return { me, value, hasGuide: hasGuideIn(messages) }
+  } catch {
+    return null
+  }
+}
+
+// The attached board's table of contents (compactionNote), read from the store inside
+// `exclusive` as the tools read it; '' when no board is attached, it is empty, or the read fails
+async function boardContents($, me) {
+  try {
     const found = await exclusive(async () => {
       const att = await attachmentOf($, me)
       return att === null ? null : { name: att.meta.name, cards: (await storedBoard($, att.id)).cards }
     })
-    if (found === null || found.cards.length === 0) return e
-    const text = compactionNote(found.cards, { name: found.name, maxCards })
-    if (text === '') return e
-    return { ...e, message: { ...e.message, content: [...e.message.content, { type: 'text', text }] } }
+    if (found === null || found.cards.length === 0) return ''
+    return compactionNote(found.cards, { name: found.name, maxCards })
   } catch (error) {
     try {
-      $.ui.log(`whiteboard: 圧縮の要約にボードの目次を足せませんでした: ${messageOf(error)}`, { to: 'debug' })
+      $.ui.log(`whiteboard: 圧縮の後にボードの目次を渡せませんでした: ${messageOf(error)}`, { to: 'debug' })
     } catch {}
-    return e
+    return ''
   }
+}
+
+// The blocks to hand the model with one of the person's prompts, in order: the guide (short and
+// full) when the conversation no longer holds it (a fresh session, after /clear or a compaction);
+// the board's table of contents on the first prompt after a compaction (any guide setting); with
+// full, the tool lines when the prompt holds a keyword (guide.js makeGuideTurns). Never throws.
+async function contextFor($, e, guideMode, guideTurns) {
+  const blocks = []
+  const look = await lookConversation($)
+  if (guideMode !== 'off' && (look === null ? !guidedInLoad : !look.hasGuide)) {
+    blocks.push(GUIDE_SHORT)
+    guidedInLoad = true
+  }
+  if (look !== null && look.value.compacted) {
+    const contents = await boardContents($, look.me)
+    if (contents !== '') blocks.push(contents)
+    try {
+      await $.state.set(LOOK, { ...look.value, compacted: false })
+    } catch {}
+  }
+  if (guideMode === 'full') {
+    const lines = guideTurns(e.text)
+    if (lines !== '') blocks.push(lines)
+  }
+  return blocks
 }
 
 export function register(on, options) {
   recentMarks = null
+  guidedInLoad = false
   staleHours = staleHoursOf(options)
   maxCards = maxCardsOf(options)
   tools = toolsFor(maxCards)
@@ -842,49 +868,35 @@ export function register(on, options) {
   on('tool.call', { tool: 'mcp__whiteboard__list_boards' }, ($, e) => listBoards($, e))
   on('tool.call', { tool: 'mcp__whiteboard__rename_board' }, ($, e) => renameBoard($, e))
 
-  // The guide: one fixed section at the end of the system prompt, the same text on every call
-  // (nothing of the cards in it), so the prompt cache is not spent. Off: nothing is added.
-  on('prompt.compose', async ($, e, next) => withGuide(await next(e), e.traits, guideMode))
-
-  // The session's title, which the app hands over at the start too (the board's meta keeps the
-  // title of the session that wrote it last)
-  on('classic.SessionStart', async ($, e, next) => {
-    await noteAbout($, e)
-    return next(e)
-  })
-
-  // The person's first request and the session's title are kept for the meta. full: when the
-  // person's message holds a keyword, the lines on which tool to use are handed to the model with
-  // it (additionalContext); the message itself is not changed. Not more than once in a few turns.
-  // Only the person's own messages count. The person's prompt also starts a new turn for the marks
-  // of the cards Claude changes (recent.js).
-  on('classic.UserPromptSubmit', async ($, e, next) => {
-    await noteAbout($, e)
-    await nextTurn($, e)
-    // Another session on the same board may have written it since the last turn
+  // A prompt. The person's own (recent.js isPersonPrompt): the first request is kept for the
+  // meta, a new turn starts for the marks of the cards Claude changes (recent.js), and what
+  // contextFor gives is handed to the model with it as `context` blocks the person does not see
+  // (the prompt itself is not changed). Any prompt: another session on the same board may have
+  // written it since the last turn. A slash command gets no context.
+  on('prompt.submit', async ($, e, next) => {
+    const isPerson = isPersonPrompt(e)
+    if (isPerson) {
+      await noteAbout($, e)
+      await nextTurn($, e)
+    }
     await syncBoard($)
     await syncList($)
-    const result = await next(e)
-    if (guideMode !== 'full' || !isPersonPrompt(e)) return result
-    const lines = guideTurns(e.prompt)
-    if (lines === '') return result
-    return { ...result, additionalContext: [...(result?.additionalContext ?? []), lines] }
+    const blocks = isPerson && e.command === undefined ? await contextFor($, e, guideMode, guideTurns) : []
+    return next(blocks.length === 0 ? e : { ...e, context: [...(e.context ?? []), ...blocks] })
   })
 
-  // The main loop's turn ends: what another session wrote meanwhile shows now (a subagent's end is left alone)
+  // The main loop's turn ends: what another session wrote meanwhile shows now, and the
+  // conversation is looked at, so that a compaction during the turn is known at the next prompt
+  // (a subagent's end is left alone)
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId === undefined) {
       await syncBoard($)
       await syncList($)
+      await lookConversation($)
     }
     return result
   })
-
-  // The board's table of contents after a compaction (withCompactionNote); next is called once,
-  // with the row as it came when nothing is added. The catch covers a throw or an overrun (a store
-  // that does not answer): the row goes on as it came, or as `next` already stored it.
-  on('session.append', { door: 'compaction' }, async ($, e, next) => next(await withCompactionNote($, e))).catch(($, e, next) => next(e))
 
   // /whiteboard opens the pane (a helper: the band's button is the way in)
   on('command.run', { command: 'whiteboard' }, async ($) => {
