@@ -1,6 +1,6 @@
 {
   "name": "ui-sampler",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A labelled catalog of every place a mod can draw, every API it can call and every value it can read",
   "author": { "name": "Natsume777" },
   "types": "./types/index.d.ts"

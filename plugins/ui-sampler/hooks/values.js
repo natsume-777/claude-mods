@@ -4,8 +4,9 @@
 //   $ の取得系        the getters on $, fetched when the view opens and on [再取得]; the light
 //                     ones again every AUTO_REFRESH_MS while the view is shown, never otherwise.
 //                     [session.repo] reads git, so it waits for its button
-//   イベントの入力    the last input of each engine event below and of every classic.* event,
-//                     kept by hooks that pass every event on unchanged
+//   イベントの入力    the last input of each engine event below, kept by hooks that pass every
+//                     event on unchanged (none on classic.* or session.compact: where a built-in
+//                     plugin sits outermost, those are not passed to installed mods)
 //   ボタンで呼ぶもの  calls that cost tokens, an API call, the network or a process, or read
 //                     what may hold secrets: made only from their buttons
 //   state / store     this mod's own $.state and $.store, read only
@@ -21,8 +22,6 @@ import {
   GETTERS,
   AUTO_GETTERS,
   EVENTS,
-  CLASSIC_EVENTS,
-  CLASSIC_NOTE,
   CALLS,
   SECTIONS,
   HOOK_NOTE,
@@ -49,7 +48,6 @@ import {
   eventShape,
   stepShape,
   toolCallShape,
-  classicShape,
   valueKey,
   differsApartFromClock,
 } from './value-format.js'
@@ -437,7 +435,7 @@ async function drawValues($, e, guard) {
     )
   }
 
-  // ----- イベントの入力: the engine events, then every classic event received -----
+  // ----- イベントの入力: the engine events -----
   for (const event of EVENTS) {
     const entry = received[event.id]
     rows.events.push(
@@ -449,18 +447,6 @@ async function drawValues($, e, guard) {
       ),
     )
   }
-  const classicNames = Object.keys(received).filter(name => name.startsWith('classic.'))
-  const known = CLASSIC_EVENTS.map(name => 'classic.' + name)
-  classicNames.sort((a, b) => known.indexOf(a) - known.indexOf(b))
-  rows.events.push(Text({ key: 'classic-heading', bold: true, children: [`classic.*（${classicNames.length} 種類を受け取った）`] }))
-  for (const name of classicNames) {
-    const entry = received[name]
-    rows.events.push(
-      valueRow(ui, { id: 'e:' + name, label: `[${name}]`, entry, count: entry?.count, empty: '', note: CLASSIC_NOTE }, picked, onDetail),
-    )
-  }
-  const missing = known.filter(name => !classicNames.includes(name)).map(name => name.slice('classic.'.length))
-  if (missing.length > 0) rows.events.push(dim(ui, 'classic-missing', 'まだ受け取っていない classic: ' + missing.join(', ')))
 
   return page(ui, [
     header(ui, {
@@ -526,12 +512,6 @@ export function registerValues(on) {
     return next(e)
   })
 
-  // ===== [session.compact] on('session.compact'): counts only =====
-  on('session.compact', async ($, e, next) => {
-    await keepEvent($, 'session.compact', eventShape('session.compact', e))
-    return next(e)
-  })
-
   // ===== [prompt.submit] on('prompt.submit'): the text's length only =====
   on('prompt.submit', async ($, e, next) => {
     await keepEvent($, 'prompt.submit', eventShape('prompt.submit', e))
@@ -564,9 +544,4 @@ export function registerValues(on) {
     return next(e)
   })
 
-  // ===== [classic.*] on('classic.*'): every classic event, its common fields =====
-  on('classic.*', async ($, e, next) => {
-    await keepEvent($, next.event, classicShape(next.event, e))
-    return next(e)
-  })
 }

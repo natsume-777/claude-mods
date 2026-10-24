@@ -77,8 +77,9 @@ export const GETTERS = [
 export const AUTO_GETTERS = GETTERS.filter(getter => getter.isAuto).map(getter => getter.id)
 
 /**
- * The engine events whose last input values.js keeps, in the order the view lists them. The
- * classic (settings) hook events follow, each under its own name (CLASSIC_EVENTS).
+ * The engine events whose last input values.js keeps, in the order the view lists them. None of
+ * classic.* or session.compact: where a built-in plugin sits outermost, those are not passed to
+ * installed mods, so the view would show them only where nothing sits there.
  */
 export const EVENTS = [
   { id: 'session.start', note: 'セッションの開始（有効化やワーカーの再起動でも来る）。cwd、surface、isInteractive' },
@@ -87,7 +88,6 @@ export const EVENTS = [
   { id: 'session.attach', note: 'surface（クライアント）がつながった' },
   { id: 'session.detach', note: 'surface（クライアント）が離れた' },
   { id: 'session.receive', note: 'ほかから届いたメッセージ。本文は文字数だけ' },
-  { id: 'session.compact', note: '会話の圧縮。メッセージは数だけ、instructions は文字数だけ' },
   { id: 'prompt.submit', note: '送られたプロンプト。本文は文字数だけ、添付と context は数だけ' },
   { id: 'turn.start', note: 'ターンの始まり。本文は文字数だけ' },
   {
@@ -98,50 +98,6 @@ export const EVENTS = [
   { id: 'tool.call', note: 'ツールの呼び出し。入力はキー名だけ。結果は deny か、isError と text の文字数' },
   { id: 'plugin.register', note: 'プラグインの読み込み（最後の 1 つ）。uses はキー名だけ' },
 ]
-
-/**
- * Every classic hook event of the type declarations (ClassicHookEvent, 2.1.286), so the view
- * can say which never arrived. One `classic.*` hook keeps them all.
- */
-export const CLASSIC_EVENTS = [
-  'SessionStart',
-  'Setup',
-  'SessionEnd',
-  'UserPromptSubmit',
-  'UserPromptExpansion',
-  'PreToolUse',
-  'PostToolUse',
-  'PostToolUseFailure',
-  'PostToolBatch',
-  'PermissionRequest',
-  'PermissionDenied',
-  'Notification',
-  'MessageDisplay',
-  'Stop',
-  'StopFailure',
-  'SubagentStart',
-  'SubagentStop',
-  'PreCompact',
-  'PostCompact',
-  'PreModelSwitch',
-  'PostModelSwitch',
-  'ConfigChange',
-  'CwdChanged',
-  'DirectoryAdded',
-  'FileChanged',
-  'InstructionsLoaded',
-  'Elicitation',
-  'ElicitationResult',
-  'TaskCreated',
-  'TaskCompleted',
-  'TeammateIdle',
-  'WorktreeCreate',
-  'WorktreeRemove',
-]
-
-/** The note of every classic event's [詳細]. */
-export const CLASSIC_NOTE =
-  '設定ファイルのフック（classic）と同じイベント。共通の項目（session_id、transcript_path、cwd、permission_mode など）だけを出し、ほかの項目はキー名だけ（プロンプトやツールの中身を出さないため）'
 
 /**
  * The calls made only from a button. `cost` marks what a press spends: 'tokens' (a model
@@ -452,13 +408,6 @@ export function eventShape(name, e) {
       return { surface: e.surface, clientId: e.clientId, reason: e.reason }
     case 'session.receive':
       return { origin: e.origin?.kind, textLength: (e.text ?? '').length, event: e.event, agentId: e.agentId }
-    case 'session.compact':
-      return {
-        trigger: e.trigger,
-        agentId: e.agentId,
-        instructionsLength: e.instructions === undefined ? undefined : e.instructions.length,
-        messages: (e.messages ?? []).length,
-      }
     case 'prompt.submit':
       return {
         textLength: (e.text ?? '').length,
@@ -514,25 +463,6 @@ export function toolCallShape(e, result) {
   else if (typeof result.deny === 'string') outcome = { deny: cut(result.deny, TEXT_LIMIT) }
   else outcome = { isError: result.isError ?? false, textLength: typeof result.text === 'string' ? result.text.length : undefined }
   return { tool: e.tool, agentId: e.agentId, inputKeys: input, result: outcome }
-}
-
-/** The fields every classic event shares (BaseHookInput); the rest by key name only. */
-const CLASSIC_COMMON = ['session_id', 'transcript_path', 'cwd', 'prompt_id', 'permission_mode', 'agent_id', 'agent_type']
-
-/**
- * A classic event's input: its common fields, and the names of the rest. PreToolUse's `e`
- * is the tool call's envelope instead: the tool and its input's key names.
- */
-export function classicShape(name, e) {
-  if (name === 'classic.PreToolUse') {
-    const { tool, inputKeys } = toolCallShape(e, undefined)
-    return { tool, inputKeys }
-  }
-  const shape = {}
-  for (const field of CLASSIC_COMMON) if (e[field] !== undefined) shape[field] = e[field]
-  if (e.effort?.level !== undefined) shape.effort = e.effort.level
-  shape.otherKeys = Object.keys(e).filter(key => key !== 'hook_event_name' && key !== 'effort' && !CLASSIC_COMMON.includes(key))
-  return shape
 }
 
 // ----- Keys -----
