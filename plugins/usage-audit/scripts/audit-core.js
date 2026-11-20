@@ -9,9 +9,10 @@
 // model ratio (haiku 1, sonnet 3, opus 5). The subscription's real formula is not public, so
 // every saving below is an estimate in those units, not a measured saving.
 //
-// Output contains counts, tool names, agent types, model names, plugin names, file basenames
-// and session id prefixes only; never prompt, response or tool-result text, nor agent or skill
-// descriptions.
+// Output contains counts, tool names, agent types, the Agent tool's short descriptions (the
+// `description` a call was given, as usage-ledger shows them), model names, plugin names, file
+// basenames, session ids and agent ids only; never prompt, response or tool-result text, nor the
+// descriptions in agent definitions or skill listings.
 
 import { parseThread, aggregateThreads, modelWeight, contextOf, isoString, TYPES, DEFAULT_WEIGHTS, HANDOFF_OUTPUT } from './aggregate.js';
 
@@ -253,12 +254,66 @@ function taskBoundary(t, fresh, mw, T) {
   return best;
 }
 
+const str = (v) => (typeof v === 'string' && v.trim() ? v : '');
+const known = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => str(v)));
+
+/**
+ * The Agent (or Task) tool calls in a thread's records, added to `into`:
+ *   byToolUseId  tool-use id -> { agentType (the call's subagent_type), description }
+ *   byAgentId    agent id (the subagent's file name without "agent-") -> the same, for calls
+ *                whose tool result names the agent it started (toolUseResult.agentId); the
+ *                result's own agentType / description fill what the call left out
+ * Only those two fields are kept; the call's prompt never is.
+ */
+export function agentCalls(records, into = { byToolUseId: new Map(), byAgentId: new Map() }) {
+  for (const r of records || []) {
+    if (!r || typeof r !== 'object') continue;
+    const c = r.message && r.message.content;
+    if (!Array.isArray(c)) continue;
+    if (r.type === 'assistant') {
+      for (const b of c) {
+        if (!b || b.type !== 'tool_use' || (b.name !== 'Agent' && b.name !== 'Task') || !b.id) continue;
+        const inp = b.input || {};
+        into.byToolUseId.set(b.id, known({ agentType: inp.subagent_type, description: inp.description }));
+      }
+    } else if (r.type === 'user') {
+      const tur = r.toolUseResult;
+      if (!tur || typeof tur !== 'object' || !str(tur.agentId)) continue;
+      const b = c.find((x) => x && x.type === 'tool_result');
+      const call = (b && into.byToolUseId.get(b.tool_use_id)) || {};
+      into.byAgentId.set(tur.agentId, { ...known({ agentType: tur.agentType, description: tur.description }), ...call });
+    }
+  }
+  return into;
+}
+
+/** agentCalls over a session's main thread and every subagent (subagents can start subagents). */
+export function sessionAgentCalls(s) {
+  const calls = agentCalls(s.main);
+  for (const a of s.subagents || []) agentCalls(a.records, calls);
+  return calls;
+}
+
+/**
+ * A subagent's agent type and description, from every source there is: its meta.json first,
+ * then the Agent call linked by meta.toolUseId, then the call whose result names its agent id.
+ * calls: sessionAgentCalls() of its session.
+ */
+export function subagentInfo(sub, calls) {
+  const meta = (sub && sub.meta) || {};
+  const byCall = (str(meta.toolUseId) && calls && calls.byToolUseId.get(meta.toolUseId)) || {};
+  const byResult = (calls && calls.byAgentId.get(String(sub.id).replace(/^agent-/, ''))) || {};
+  const pick = (k) => str(meta[k]) || str(byCall[k]) || str(byResult[k]);
+  return { agentType: pick('agentType') || '?', description: pick('description') };
+}
+
 /**
  * sessions: [{ id, project, main: records[], subagents: [{ id, meta, records }] }]
  * opts: { since, until (epoch ms, until exclusive), top, weights,
  *   agentDefs: { [agentType]: { path, cacheTtl, tools, model } } (located by audit.js),
  *   bySession (adds perSession[], see sessionSummaries),
- *   compareAt (epoch ms; adds perSession[] and compare, see compareSessions) }
+ *   compareAt (epoch ms; adds perSession[] and compare, see compareSessions),
+ *   raw (adds raw[]: one entry per request in range, see "what usage-ledger's export shows") }
  *
  * A request counts when its timestamp is in [since, until). Thread-shape facts (first and last
  * context, gaps, resumes) are read on the whole thread so a range boundary does not invent a gap.
@@ -280,8 +335,10 @@ export function audit(sessions, opts = {}) {
   // ---- threads with per-request annotations
   const threads = [];
   for (const s of sessions) {
-    const parts = [{ id: 'main', kind: 'main', agentType: '(main)', records: s.main || [] }]
-      .concat((s.subagents || []).map((a) => ({ id: a.id, kind: 'sub', agentType: (a.meta && a.meta.agentType) || '?', records: a.records || [] })));
+    const calls = sessionAgentCalls(s);
+    const parts = [{ id: 'main', thread: 'main', kind: 'main', agentType: '(main)', description: '', records: s.main || [] }]
+      .concat((s.subagents || []).map((a) => ({ id: a.id, thread: String(a.id).replace(/^agent-/, ''), kind: 'sub',
+        ...subagentInfo(a, calls), records: a.records || [] })));
     for (const p of parts) {
       const { requests } = parseThread(p.records);
       if (!requests.length) continue;
@@ -298,7 +355,7 @@ export function audit(sessions, opts = {}) {
       });
       const w5 = sum(requests.map((q) => q.tok.cache_write_5m)), w1 = sum(requests.map((q) => q.tok.cache_write_1h));
       threads.push({ key: `${s.id}/${p.id}`, session: s.id, project: s.project || '', kind: p.kind, agentType: p.agentType,
-        rows, results, touches, attachments, skillCalls, commands, writeType: w1 > w5 ? 'cache_write_1h' : 'cache_write_5m' });
+        description: p.description, thread: p.thread, display: `${s.id.slice(0, 8)}/${p.thread}`, rows, results, touches, attachments, skillCalls, commands, writeType: w1 > w5 ? 'cache_write_1h' : 'cache_write_5m' });
     }
   }
   /**
@@ -318,7 +375,7 @@ export function audit(sessions, opts = {}) {
     return out;
   };
   const live = threads.filter((t) => t.rows.some((r) => r.inRange));
-  const agg = aggregateThreads(live.map((t) => ({ key: t.key, label: t.key, agentType: t.agentType, description: '',
+  const agg = aggregateThreads(live.map((t) => ({ key: t.key, label: t.key, agentType: t.agentType, description: t.description,
     requests: t.rows.filter((r) => r.inRange).map((r) => r.q) })), { weights: W, top });
   const total = agg.total.weighted;
   const sessionIds = [...new Set(live.map((t) => t.session))];
@@ -789,6 +846,55 @@ export function audit(sessions, opts = {}) {
   findings.sort((a, b) => b.saving - a.saving);
   const shown = findings.filter((f) => f.share >= MIN_SHARE);
 
+  // ---- what usage-ledger's export shows, over all sessions in range. Threads are named
+  // "<session id prefix>/<main or agent id>".
+  // threads: every thread with requests in range, heaviest first, cut at top (count: all)
+  const byKey = new Map(live.map((t) => [t.key, t]));
+  const shownKey = (k) => (byKey.get(k) || { display: k }).display;
+  const threadList = {
+    count: agg.threads.length,
+    top: agg.threads.slice(0, top).map((x) => ({ thread: shownKey(x.key), agentType: x.agentType, description: x.description,
+      models: x.models, requests: x.requests, tok: x.tok, weighted: x.weighted, share: total ? x.weighted / total : 0,
+      start: isoString(x.start), end: isoString(x.end), firstContext: x.firstContext, lastContext: x.lastContext })),
+  };
+  // biggest: the heaviest single requests in range, all threads, cut at top
+  const biggest = agg.biggest.map((q) => {
+    const t = byKey.get(q.thread) || {};
+    return { ts: isoString(q.ts), thread: shownKey(q.thread), agentType: t.agentType || '?', description: t.description || '',
+      model: q.model, context: q.context, write: q.write, output: q.output, weighted: q.weighted, tools: q.tools };
+  });
+  // mainTools: the main threads' requests in range grouped by the tools the response called
+  // ('text' for none, several joined by '+'); share = of the main threads' weight; heaviest
+  // first, cut at top (count: all tool sets)
+  const mainWeighted = sum(mainRows.map((r) => r.weighted));
+  const toolSets = new Map();
+  for (const r of mainRows) {
+    const k = r.q.tools.length ? [...new Set(r.q.tools)].sort().join('+') : 'text';
+    const e = toolSets.get(k) || { tools: k, requests: 0, tok: Object.fromEntries(TYPES.map((x) => [x, 0])), weighted: 0 };
+    e.requests += 1; e.weighted += r.weighted;
+    for (const x of TYPES) e.tok[x] += r.q.tok[x];
+    toolSets.set(k, e);
+  }
+  const mainTools = { count: toolSets.size, top: [...toolSets.values()].map((e) => ({ ...e, share: mainWeighted ? e.weighted / mainWeighted : 0 }))
+    .sort((a, b) => b.weighted - a.weighted).slice(0, top) };
+  // gaps: the requests behind gapTax (in range, > 5 min after the thread's previous request),
+  // heaviest cache write first, cut at top (count: all)
+  const gapRows = [];
+  for (const t of live) for (const r of t.rows) {
+    if (!r.inRange || r.i === 0 || r.gap <= FIVE_MIN) continue;
+    gapRows.push({ ts: isoString(r.q.ts), thread: t.display, agentType: t.agentType, gapSeconds: r.gap, ttlSeconds: r.ttl,
+      state: r.gap > r.ttl ? 'expired' : 'within', trigger: r.trigger, context: r.ctx, write: writeTok(r.q),
+      cacheRead: r.q.tok.cache_read, weighted: writeWeigh(r.q) });
+  }
+  gapRows.sort((a, b) => b.weighted - a.weighted);
+  const gaps = { count: gapRows.length, top: gapRows.slice(0, top) };
+  // raw (opts.raw): one entry per request in range, oldest first, with usage-ledger's .jsonl
+  // fields plus the full session id; ts stays epoch ms here (audit.js writes it)
+  const raw = opts.raw ? live.flatMap((t) => t.rows.filter((r) => r.inRange).map((r) => ({
+    ts: r.q.ts, id: String(r.q.id ?? ''), session: t.session, thread: t.thread, agentType: t.agentType, description: t.description,
+    model: r.q.model, ...Object.fromEntries(TYPES.map((x) => [x, r.q.tok[x]])), context: r.ctx, weight: Math.round(r.weighted),
+    tools: r.q.tools.map(String) }))).sort((a, b) => a.ts - b.ts) : null;
+
   let perSession, compare;
   if (opts.bySession || opts.compareAt != null) {
     const largeCount = new Map();
@@ -804,9 +910,13 @@ export function audit(sessions, opts = {}) {
     scope: { sessions: sessionIds.length, threads: live.length, span: agg.span, since: opts.since ?? null, until: opts.until ?? null },
     total: agg.total,
     byType: agg.byType,
-    byThreadKind: agg.byAgentType.map((e) => ({ kind: e.key, runs: e.runs, requests: e.requests, weighted: e.weighted, share: total ? e.weighted / total : 0 })),
-    byModel: agg.byModel.map((e) => ({ model: e.key, requests: e.requests, weighted: e.weighted, share: total ? e.weighted / total : 0 })),
+    byThreadKind: agg.byAgentType.map((e) => ({ kind: e.key, runs: e.runs, requests: e.requests, tok: e.tok, weighted: e.weighted, share: total ? e.weighted / total : 0 })),
+    byModel: agg.byModel.map((e) => ({ model: e.key, requests: e.requests, tok: e.tok, weighted: e.weighted, share: total ? e.weighted / total : 0 })),
+    threads: threadList,
+    biggest,
+    mainTools,
     gapTax: tax,
+    gaps,
     mainContext,
     agentTypes: agentTypes.map(({ _threads, ...a }) => a),
     skillListing,
@@ -817,6 +927,7 @@ export function audit(sessions, opts = {}) {
     omittedFindings: findings.length - Math.min(shown.length, top),
     ...(perSession ? { perSession } : {}),
     ...(compare ? { compare } : {}),
+    ...(raw ? { raw } : {}),
   };
 }
 

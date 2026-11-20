@@ -4,7 +4,7 @@
 //
 //   node audit.js [--project DIR | --all-projects] [--session ID]... [--since YYYY-MM-DD]
 //                 [--until YYYY-MM-DD] [--tz local|utc] [--top N] [--by-session]
-//                 [--compare-at DATETIME] [--json]
+//                 [--compare-at DATETIME] [--raw FILE] [--json]
 //
 // --project defaults to <config>/projects/<cwd with every non-alphanumeric character replaced
 // by '-'>, where <config> is CLAUDE_CONFIG_DIR or ~/.claude. --since/--until are calendar days
@@ -15,15 +15,19 @@
 // in range into before and after DATETIME, with the median of each metric per group and the
 // difference (compare). DATETIME is YYYY-MM-DD, YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, with
 // an optional zone (Z, +09:00); without a zone it is in --tz.
+// --raw FILE also writes one JSON line per request in range to FILE, oldest first, with
+// usage-ledger's .jsonl fields (ts in --tz with its offset, id, thread, agentType, description,
+// model, the token types, context, weight, tools, src) plus the session id.
 //
-// Prints counts, tool names, agent types, model names, file basenames and session id prefixes
-// only; never conversation text.
+// Prints counts, tool names, agent types, the Agent tool's short descriptions, model names, file
+// basenames, session ids and agent ids only; never conversation text, prompts, tool results or
+// the descriptions in agent definitions and skill listings.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { audit, fmt } from './audit-core.js';
+import { audit, fmt, sessionAgentCalls, subagentInfo } from './audit-core.js';
 
-const USAGE = 'usage: node audit.js [--project DIR | --all-projects] [--session ID]... [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--tz local|utc] [--top N] [--by-session] [--compare-at DATETIME] [--json]';
+const USAGE = 'usage: node audit.js [--project DIR | --all-projects] [--session ID]... [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--tz local|utc] [--top N] [--by-session] [--compare-at DATETIME] [--raw FILE] [--json]';
 
 function fail(msg) {
   console.error(msg);
@@ -49,6 +53,7 @@ function parseArgs(argv) {
     else if (v === '--top') a.top = Number(val());
     else if (v === '--by-session') a.bySession = true;
     else if (v === '--compare-at') a.compareAt = val();
+    else if (v === '--raw') a.raw = val();
     else if (v === '--json') a.json = true;
     else if (v === '-h' || v === '--help') a.help = true;
     else if (!a.bad) a.bad = v;
@@ -212,9 +217,25 @@ for (const dir of projectDirs) {
 }
 if (!sessions.length) fail('no sessions matched');
 
-const agentTypes = new Set(sessions.flatMap((s) => s.subagents.map((a) => (a.meta && a.meta.agentType) || '?')));
+const agentTypes = new Set(sessions.flatMap((s) => {
+  const calls = sessionAgentCalls(s);
+  return s.subagents.map((a) => subagentInfo(a, calls).agentType);
+}));
 const agentDefs = locateAgents(agentTypes, sessions.map((s) => s.cwd), configDir);
-const r = audit(sessions, { since, until, top: args.top, agentDefs, bySession: args.bySession, compareAt });
+const r = audit(sessions, { since, until, top: args.top, agentDefs, bySession: args.bySession, compareAt, raw: !!args.raw });
+
+/** `2026-10-03T09:00:00.000+09:00`: the time in --tz with its offset, as usage-ledger writes it. */
+function isoLocal(ms) {
+  const a = Math.abs(tzOffsetMinutes);
+  const zone = (tzOffsetMinutes < 0 ? '-' : '+') + String(Math.floor(a / 60)).padStart(2, '0') + ':' + String(a % 60).padStart(2, '0');
+  return Number.isFinite(ms) ? new Date(ms + tzOffsetMinutes * 60000).toISOString().slice(0, 23) + zone : '';
+}
+if (args.raw) {
+  const lines = r.raw.map((q) => JSON.stringify({ ...q, ts: isoLocal(q.ts), src: 'transcript' }));
+  try { fs.writeFileSync(args.raw, lines.length ? lines.join('\n') + '\n' : ''); } catch (e) { fail(`cannot write ${args.raw}: ${e.code || e.message}`); }
+  console.error(`wrote ${lines.length} requests to ${args.raw}`);
+}
+delete r.raw;
 
 if (args.json) {
   console.log(JSON.stringify(r, null, 1));
@@ -229,6 +250,11 @@ const pad = (x, w) => String(x).padStart(w);
 const padr = (x, w) => String(x).slice(0, w).padEnd(w);
 const day = (ms) => new Date(ms + tzOffsetMinutes * 60000).toISOString().slice(0, 16).replace('T', ' ');
 const gw = r.total.weighted;
+const TOK_COLS = [['input', 'input'], ['cache_read', 'cache read'], ['cache_write_5m', 'write 5m'], ['cache_write_1h', 'write 1h'], ['output', 'output']];
+const TOK_HEAD = TOK_COLS.map(([, h]) => pad(h, 14)).join('');
+const tokCells = (tok) => TOK_COLS.map(([k]) => pad(fmt(tok[k]), 14)).join('');
+const num = (x, f = fmt) => (x == null ? '-' : f(x));
+const dayIso = (x) => { const t = Date.parse(x); return Number.isFinite(t) ? day(t) : '-'; };
 
 p(`Usage audit: ${r.scope.sessions} sessions, ${r.scope.threads} threads, ${fmt(r.total.requests)} API requests` +
   (r.scope.span ? `  (${day(r.scope.span.start)} .. ${day(r.scope.span.end)}, tz=${args.tz})` : ''));
@@ -244,12 +270,23 @@ p(`${padr('total', 16)}${pad(fmt(r.total.all), 16)}${pad('', 12)}${pad(fmt(gw), 
 p(`cache hit ratio (read / all input-side): ${pct(r.total.cacheHitRatio)}`);
 p();
 p('== 2. Share by thread kind (main vs each agent type) ==');
-p(`${padr('kind', 28)}${pad('runs', 6)}${pad('reqs', 8)}${pad('weighted*', 16)}${pad('share', 8)}`);
-for (const k of r.byThreadKind.slice(0, args.top * 2)) p(`${padr(k.kind, 28)}${pad(k.runs, 6)}${pad(fmt(k.requests), 8)}${pad(fmt(k.weighted), 16)}${pad(pct(k.share), 8)}`);
+p(`${padr('kind', 28)}${pad('runs', 6)}${pad('reqs', 8)}${TOK_HEAD}${pad('weighted*', 16)}${pad('share', 8)}`);
+for (const k of r.byThreadKind.slice(0, args.top * 2)) p(`${padr(k.kind, 28)}${pad(k.runs, 6)}${pad(fmt(k.requests), 8)}${tokCells(k.tok)}${pad(fmt(k.weighted), 16)}${pad(pct(k.share), 8)}`);
 p();
 p('== 3. Share by model ==');
-p(`${padr('model', 28)}${pad('reqs', 8)}${pad('weighted*', 16)}${pad('share', 8)}`);
-for (const m of r.byModel) p(`${padr(m.model, 28)}${pad(fmt(m.requests), 8)}${pad(fmt(m.weighted), 16)}${pad(pct(m.share), 8)}`);
+p(`${padr('model', 28)}${pad('reqs', 8)}${TOK_HEAD}${pad('weighted*', 16)}${pad('share', 8)}`);
+for (const m of r.byModel) p(`${padr(m.model, 28)}${pad(fmt(m.requests), 8)}${tokCells(m.tok)}${pad(fmt(m.weighted), 16)}${pad(pct(m.share), 8)}`);
+p();
+p(`== 3a. Threads, heaviest first (${r.threads.top.length} of ${r.threads.count}; thread = session id prefix / main or agent id) ==`);
+p(`${padr('thread', 28)}${padr('agentType', 20)}${padr('description', 34)}${padr('models', 18)}${pad('reqs', 6)}${TOK_HEAD}${pad('weighted*', 14)}${pad('share', 8)}${pad('first ctx', 11)}${pad('last ctx', 11)}  span`);
+for (const t of r.threads.top) {
+  p(`${padr(t.thread, 28)}${padr(t.agentType, 20)}${padr(t.description || '-', 34)}${padr(t.models.map((m) => m.replace('claude-', '')).join('+'), 18)}${pad(t.requests, 6)}`
+    + `${tokCells(t.tok)}${pad(fmt(t.weighted), 14)}${pad(pct(t.share), 8)}${pad(fmt(t.firstContext), 11)}${pad(fmt(t.lastContext), 11)}  ${dayIso(t.start)} .. ${dayIso(t.end)}`);
+}
+p();
+p(`== 3b. Heaviest requests (all threads, top ${r.biggest.length}; context = input + cache read + cache write) ==`);
+p(`${padr('time', 17)}${padr('thread', 28)}${padr('model', 18)}${pad('context', 11)}${pad('write', 10)}${pad('output', 9)}${pad('weighted*', 13)}  tools`);
+for (const q of r.biggest) p(`${padr(dayIso(q.ts), 17)}${padr(q.thread, 28)}${padr(q.model.replace('claude-', ''), 18)}${pad(fmt(q.context), 11)}${pad(fmt(q.write), 10)}${pad(fmt(q.output), 9)}${pad(fmt(q.weighted), 13)}  ${q.tools.join(', ') || '(text only)'}`);
 p();
 p('== 4. Cache gap tax (requests after > 5 min idle) ==');
 p('  "expired": the gap passed the TTL the previous request wrote with, so its cache write is (mostly) a rewrite.');
@@ -259,6 +296,11 @@ for (const kind of ['main', 'sub']) for (const st of ['expired', 'within']) {
   const t = r.gapTax[kind][st];
   const by = Object.entries(t.byTrigger || {}).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ');
   p(`${padr(kind === 'main' ? 'main' : 'subagents', 12)}${padr(st, 9)}${pad(t.requests, 6)}${pad(fmt(t.write), 14)}${pad(fmt(t.weighted), 14)}${pad(pct(gw ? t.weighted / gw : 0), 8)}  ${by}`);
+}
+if (r.gaps.count) {
+  p(`Requests after > 5 min idle, heaviest cache write first (${r.gaps.top.length} of ${r.gaps.count}; TTL = what the previous request wrote with):`);
+  p(`${padr('time', 17)}${padr('thread', 28)}${pad('gap s', 8)}${pad('TTL', 5)}  ${padr('state', 8)}${padr('after', 13)}${pad('cache write', 13)}${pad('weighted*', 13)}`);
+  for (const g of r.gaps.top) p(`${padr(dayIso(g.ts), 17)}${padr(g.thread, 28)}${pad(fmt(g.gapSeconds), 8)}${pad(g.ttlSeconds === 3600 ? '1h' : '5m', 5)}  ${padr(g.state, 8)}${padr(g.trigger, 13)}${pad(fmt(g.write), 13)}${pad(fmt(g.weighted), 13)}`);
 }
 p();
 p('== 5. Main thread context per request (input + cache read + cache write) ==');
@@ -272,6 +314,11 @@ if (c.largeResults.top.length) {
   p('Large tool results in the main thread (carried until the next context drop):');
   p(`${padr('tool', 16)}${padr('target', 30)}${padr('session', 10)}${pad('tokens~', 9)}${pad('reqs', 6)}${pad('weighted*', 13)}`);
   for (const x of c.largeResults.top) p(`${padr(x.tool, 16)}${padr(x.target, 30)}${padr(x.session, 10)}${pad(fmt(x.tokens), 9)}${pad(x.requests, 6)}${pad(fmt(x.carry), 13)}`);
+}
+if (r.mainTools.count) {
+  p(`Main thread requests by the tools the response called (text = no tool, several joined by +; ${r.mainTools.top.length} of ${r.mainTools.count} tool sets):`);
+  p(`${padr('tools', 40)}${pad('reqs', 7)}${pad('weighted*', 14)}${pad('of main', 9)}`);
+  for (const x of r.mainTools.top) p(`${padr(x.tools, 40)}${pad(fmt(x.requests), 7)}${pad(fmt(x.weighted), 14)}${pad(pct(x.share), 9)}`);
 }
 if (c.idleResumes.length) {
   p('Resumes after the 1-hour cache expired:');
@@ -327,8 +374,6 @@ r.findings.forEach((f, i) => {
   p(`   action: ${f.action}`);
 });
 if (r.omittedFindings) p(`\n(${r.omittedFindings} smaller findings omitted: below 0.5% of the total or past --top)`);
-const num = (x, f = fmt) => (x == null ? '-' : f(x));
-const dayIso = (x) => { const t = Date.parse(x); return Number.isFinite(t) ? day(t) : '-'; };
 if (r.perSession) {
   p();
   p('== 10. Per session (requests in range; turns = the person\'s prompts that started a turn in the main thread) ==');

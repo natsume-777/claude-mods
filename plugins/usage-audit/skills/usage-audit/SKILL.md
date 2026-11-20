@@ -22,6 +22,8 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/audit.js" --since <7日前の YYYY-MM-DD> --
 - すべてのプロジェクトを見るなら `--all-projects`、特定のセッションなら `--session <id の先頭>`（くり返せる）
 - セッションごとの合計が要るなら `--by-session` を足します。`perSession` に、範囲の中のすべてのセッションが開始順に並びます（`--top` で切られません）
 - 結果は一時ファイルに書き、`findings`、`total`、`byThreadKind`、`mainContext`、`agentTypes`、`skillListing` など必要な部分だけを読みます。全文を会話に入れません（reference.md の「大きな結果は文脈に入れない」）
+- どのサブエージェントが重かったかは `threads`（スレッドごとの種類・説明・モデル・消費）、重い 1 回は `biggest`、メインのツール別は `mainTools`、5 分を超えて空いた要求は `gaps` にあります。いずれも `--top` 件までで、全体の数は `count` です
+- 要求 1 回ずつの記録が要るなら `--raw <ファイル>` を足します。1 行 1 要求の JSON（時刻、セッション、スレッド、種類、説明、モデル、トークンの種類別、文脈、重み、ツール）を書きます。読むときは grep などで要る行だけにします
 - Node がない環境では動きません。そのときは、Node が要ることを伝えて止めます
 
 ## 2. 所見を選ぶ
