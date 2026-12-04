@@ -1,26 +1,33 @@
-// Shows context, 5-hour limit and weekly limit usage in the band above the prompt.
+// Shows context, 5-hour limit and weekly limit usage in the band above the prompt, and gives
+// Claude the same figures through a tool of its own (mcp__usage-band__usage).
 // On a narrow band the parts give way in a fixed order (fitBand): the clock first, then the
 // reset countdowns, then the bars shorten, then the bars go; the labels and percentages stay.
 // Every meter keeps its width (flexShrink 0), so none of them overlaps another or wraps.
-// The context figure is this session's own. The rate-limit figures are the account's. Where the
-// desktop app's own usage card answers (its ccd_session_mgmt server's get_usage), the 5h and weekly
-// figures come from it, so the band shows what the app shows; elsewhere (the terminal) they come
-// from the session's last API response, which lags the card by a few minutes. The newest reading
-// any session made is shared through $.store, and every session shows the newer of its own and
-// the stored.
-// With the `log` option on, each reading a session publishes to the store is also appended to
-// a daily JSON Lines file under `logDir`, so the readings can be aggregated later.
+//
+// The context figure is this session's own. The rate-limit figures are the account's, and are
+// chosen per window kind (5h, 7d, a gateway's $), each kind on its own, from three sources:
+// - card: the desktop app's usage card (its ccd_session_mgmt server's get_usage), read by the
+//   band or answered to the model's own call of it; what the app shows
+// - measure: the rateLimits of session.measure, from an API response this session just had; they
+//   lag the card by a few minutes
+// - poll: the rateLimits of $.session.usage(), the session's last response however old (an idle
+//   session's are stale)
+// A percentage may fall within a window (the account's limit can be reset early, keeping the
+// reset time or moving it), so the figures are chosen by source and time, not by which is
+// higher (pick). Each kind's chosen figures are shared through $.store, so one session's 5h and
+// another's 7d combine, and every session shows the same.
+// With the `log` option on, each change a session makes to the shared figures is also appended
+// to a daily JSON Lines file under `logDir`, so the figures can be aggregated later.
 
 // This session's context, from $.session.usage() or session.measure; never shared
 let context = null
-// This session's own rate-limit readings, { rateLimits, measuredAt, src }, one per source:
-// measuredAt is $.clock.now() ms when the figures arrived here (neither source gives a time of
-// its own), src is 'card' (the app's usage card) or 'response' (the last API response)
-let fromCard = null
-let fromResponse = null
-// Whether the last read of the card answered with figures; while it does, the card's reading is
-// this session's own and the response's is not used
-let cardOk = false
+// This session's own rate-limit figures, by source and then by kind. An entry is
+// { kind, percentUsed, resetsAt?, src, measuredAt, since? }: measuredAt is $.clock.now() ms when
+// the source last gave the figures (none of the sources gives a time of its own); a poll's
+// unchanged figures keep the time they were first read, as they may be old. A measure's `since`
+// is when it first gave these figures, which tells a response that only lags (since before a
+// card's read) from one that moved (pick).
+let own = { card: {}, measure: {}, poll: {} }
 // When the last read of the card started, for the throttle
 let cardAt = null
 // The read of the card in flight, which a second caller waits on instead of reading again
@@ -29,15 +36,15 @@ let cardPending = null
 let cardLater = null
 // The read after a /clear or /resume (session.end), kept so a later end can stop it
 let switchLater = null
-// The reading drawn: own, or the stored one when that is newer
-let shown = null
+// The entries drawn, by kind: the chosen ones (sync)
+let shown = {}
 // Refreshes the countdowns; kept so a later session.start or session.end can stop it
 let ticker = null
 // register()'s options, defaults filled in
 let config = null
-// The last reading appended to the log, so a reading stored again (after another session's older
-// write landed last) is not logged twice
-let logged = null
+// The figures last appended to the log, by kind, so figures stored again (after another
+// session's older write landed last) are not logged twice
+let logged = {}
 // Log appends run one after another, so two in one session never read the same old file
 let logQueue = Promise.resolve()
 // Whether this session has shown its one toast about the log
@@ -50,13 +57,24 @@ const SWITCH_REASONS = ['clear', 'resume']
 // How long after such an end the figures are read again
 const AFTER_SWITCH_MS = 1_000
 const TICK_MS = 60_000
-// The $.store key holding the newest reading any session made
-const STORE_KEY = 'rateLimits'
+// The $.store key holding the chosen figures by kind, { v: 1, limits: { <kind>: entry } }.
+// Versions up to 0.3.1 kept one whole reading under 'rateLimits'; that key is left alone, so a
+// session still running an older version and a newer one do not overwrite each other.
+const STORE_KEY = 'limits'
+const SOURCES = ['card', 'measure', 'poll']
 // Two resetsAt this close are the same window; the next window resets at least 5 hours later
 const SAME_WINDOW_MS = 3_600_000
 // Two resetsAt this close are the same figures: the card's carry milliseconds that may move
 // between reads
 const SAME_RESET_MS = 60_000
+// A card entry read this recently is the app's current figure: nothing else replaces it. A
+// session that reads the card reads it every TICK_MS, so this is missed only when no session
+// reads the card
+const CARD_FRESH_MS = 3 * TICK_MS
+// A response lags the card by a few minutes: a measure that does not move past an older card
+// entry is taken as that lag, until it is this much newer (the card then stopped answering, and
+// the measure is the current figure, such as after an early reset the card did not see)
+const MEASURE_LAG_MS = 10 * 60_000
 
 // The desktop app's usage card, and the windows of it the band shows, by label
 const CARD = { server: 'ccd_session_mgmt', tool: 'get_usage' }
@@ -67,6 +85,22 @@ const CARD_KINDS = { '5-hour limit': 'five_hour', 'Weekly · all models': 'seven
 // they have passed
 const CARD_GAP_MS = 10_000
 
+// The tool this mod gives the model: the band's figures
+const USAGE_TOOL = {
+  name: 'usage',
+  description: [
+    'Returns the figures the usage-band plugin shows above the prompt: per rate-limit window (five_hour, seven_day, and spend_limit when present) the percent used, when it resets and how long until then, where the figures came from (src) and when they were read (measuredAt), plus this session\'s context window use in percent.',
+    'The rate-limit figures are the account\'s, shared by every session on this machine; this call does not read anything new itself.',
+    'src "card" means the desktop app\'s own usage card (the same as mcp__ccd_session_mgmt__get_usage); "measure" means the rate limits reported with an API response, which can lag the card by a few minutes; "poll" means the last response this session had, which may be older.',
+    'A window whose reset time passed after its figures were read shows percentUsed 0 and no reset time. A window with no figures yet has percentUsed null.',
+  ].join(' '),
+  inputSchema: { type: 'object', properties: {} },
+  isReadOnly: true,
+}
+const USAGE_TOOL_NAME = 'mcp__usage-band__usage'
+
+// The kinds the band always shows, in order; any other kind follows them
+const BAND_KINDS = ['five_hour', 'seven_day']
 const LABELS = { five_hour: '5h', seven_day: '7d', spend_limit: '$' }
 
 const DEFAULTS = { log: false, logDir: '~/.claude/usage-band/' }
@@ -101,7 +135,13 @@ export function register(on, options) {
   // Fires again on an enable or a worker respawn, which may keep this module's variables
   on('session.start', async ($, e, next) => {
     ticker?.cancel()
-    await readUsage($)
+    // A refused registration must not keep the band from starting
+    try {
+      await $.tool.register(USAGE_TOOL)
+    } catch {}
+    try {
+      await readUsage($)
+    } catch {}
     await readCard($)
     await sync($)
     // Counts the resets down, polls this session's figures and picks up the stored ones
@@ -141,7 +181,7 @@ export function register(on, options) {
   // Fires after each turn, and when a rate-limit window moves a whole point
   on('session.measure', async ($, e, next) => {
     context = e.context
-    fromResponse = taken(fromResponse, e.rateLimits, await $.clock.now(), 'response')
+    take('measure', e.rateLimits, await $.clock.now())
     // The response moved, so the account's usage did: the card has likely moved too
     if (e.changed?.includes('rateLimits')) await readCard($)
     await sync($)
@@ -157,29 +197,32 @@ export function register(on, options) {
     return answer
   })
 
+  // The model asked this mod for the band's figures: the shared ones, after a sync with the
+  // store; the card is not read for it. Answered here, so nothing beneath runs.
+  on('tool.call', { tool: USAGE_TOOL_NAME }, async ($) => {
+    try {
+      await sync($)
+    } catch {}
+    return { result: await usageText($) }
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const elements = $.ui.resolve(e)
     const now = await $.clock.now()
     const meters = [{ label: 'ctx', used: context?.percent, resetsAt: null }]
-    for (const limit of shown?.rateLimits ?? []) {
-      const resetsAt = limit.resetsAt == null ? null : Date.parse(limit.resetsAt)
-      // A window that reset since the last measurement starts again from zero
-      const reset = resetsAt != null && resetsAt <= now
-      meters.push({
-        label: LABELS[limit.kind] ?? limit.kind,
-        used: reset ? 0 : limit.percentUsed,
-        resetsAt: reset ? null : resetsAt,
-      })
+    for (const kind of shownKinds()) {
+      const { used, resetsAt } = figureAt(shown[kind], now)
+      meters.push({ label: LABELS[kind] ?? kind, used, resetsAt })
     }
     for (const m of meters) {
       m.percent = percentText(m.used)
       m.reset = m.resetsAt == null ? null : untilReset(m.resetsAt - now)
     }
-    const stamp = shown && shown.rateLimits.length > 0 ? clockText(shown.measuredAt) : null
+    const stamp = stampOf(shown)
     const fit = fitBand(meters, stamp, e.surface, widthOf(e))
 
     const children = meters.map((m) => meter(elements, e.surface, fit, m))
-    // When the shown rate-limit figures were measured, by whichever session
+    // When the oldest of the shown rate-limit figures was read, by whichever session
     if (stamp && fit.hasClock) {
       const time = elements.Text({ dimColor: true, wrap: 'truncate-end', children: [stamp] })
       children.push(elements.Box({ key: 'rate-time', flexDirection: 'row', flexShrink: 0, alignItems: 'center', children: [time] }))
@@ -195,7 +238,7 @@ export function register(on, options) {
 async function readUsage($) {
   const usage = await $.session.usage()
   context = usage.context
-  fromResponse = taken(fromResponse, usage.rateLimits, await $.clock.now(), 'response')
+  take('poll', usage.rateLimits, await $.clock.now())
 }
 
 // Polls this session's figures, syncs with the store and redraws; a failed read keeps the last
@@ -209,10 +252,10 @@ async function refresh($) {
   $.ui.invalidate('ui.render')
 }
 
-// Reads the app's usage card into fromCard, at most once per CARD_GAP_MS: a read asked for sooner
+// Reads the app's usage card into own.card, at most once per CARD_GAP_MS: a read asked for sooner
 // is put off until then (one at a time), and a caller during a read waits on that read. Never
 // throws; a card that does not answer with figures (no such server, as in the terminal, an
-// error, or a status other than ok) leaves cardOk false, so the response's figures are used.
+// error, or a status other than ok) leaves own.card as it was, to age.
 function readCard($) {
   if (cardPending) return cardPending
   cardPending = (async () => {
@@ -227,11 +270,8 @@ function readCard($) {
       }
       cardAt = now
       const limits = await cardLimits($)
-      cardOk = limits != null
-      if (cardOk) fromCard = taken(fromCard, limits, await $.clock.now(), 'card')
-    } catch {
-      cardOk = false
-    }
+      if (limits) take('card', limits, await $.clock.now())
+    } catch {}
   })().finally(() => {
     cardPending = null
   })
@@ -255,8 +295,7 @@ async function takeCardAnswer($, answer) {
     if (!limits) return
     const now = await $.clock.now()
     cardAt = now
-    cardOk = true
-    fromCard = taken(fromCard, limits, now, 'card')
+    take('card', limits, now)
     await sync($)
     $.ui.invalidate('ui.render')
   } catch {}
@@ -304,54 +343,202 @@ function cardLimitsOf(text) {
   return limits.length > 0 ? limits : null
 }
 
-// `limits` as a new reading from `src`, or `prev` when they are empty or the same figures, so
-// measuredAt says how old the figures are, not when they were last asked for
-function taken(prev, limits, now, src) {
-  if (!Array.isArray(limits) || limits.length === 0) return prev
-  if (prev && sameFigures(prev.rateLimits, limits)) return prev
-  return { rateLimits: limits, measuredAt: now, src }
+// Takes the windows a source gave into own[src], one entry per kind, read at `now`. A kind the
+// source left out keeps its last entry. A poll's unchanged figures keep their first time.
+function take(src, limits, now) {
+  if (!Array.isArray(limits)) return
+  for (const limit of limits) {
+    const entry = entryOf(limit, src, now)
+    if (!entry) continue
+    const prev = own[src][entry.kind]
+    const same = prev != null && sameFigure(prev, entry)
+    if (src === 'poll' && same) continue
+    if (src === 'measure') entry.since = same ? (prev.since ?? prev.measuredAt) : now
+    own[src][entry.kind] = entry
+  }
 }
 
-// Whether two lists of windows say the same: the same kinds and percentages in the same order,
-// and resets within SAME_RESET_MS of each other
-function sameFigures(a, b) {
-  if (a.length !== b.length) return false
-  return a.every((x, i) => {
-    const y = b[i]
-    if (x.kind !== y.kind || x.percentUsed !== y.percentUsed) return false
-    if (x.resetsAt == null || y.resetsAt == null) return x.resetsAt == null && y.resetsAt == null
-    return Math.abs(Date.parse(x.resetsAt) - Date.parse(y.resetsAt)) < SAME_RESET_MS
-  })
+// A window as an entry, or null when it is not one: a stored value is checked the same way
+function entryOf(limit, src, measuredAt, since) {
+  if (!limit || typeof limit.kind !== 'string' || limit.kind === '' || typeof limit.percentUsed !== 'number' || !Number.isFinite(limit.percentUsed)) return null
+  if (limit.resetsAt != null && (typeof limit.resetsAt !== 'string' || Number.isNaN(Date.parse(limit.resetsAt)))) return null
+  if (!SOURCES.includes(src) || typeof measuredAt !== 'number' || !Number.isFinite(measuredAt)) return null
+  const entry = { kind: limit.kind, percentUsed: limit.percentUsed }
+  if (limit.resetsAt != null) entry.resetsAt = limit.resetsAt
+  entry.src = src
+  entry.measuredAt = measuredAt
+  if (src === 'measure' && typeof since === 'number' && Number.isFinite(since) && since <= measuredAt) entry.since = since
+  return entry
 }
 
-// This session's own reading: the card's while the card answers, else the response's
-function ownReading() {
-  return cardOk && fromCard ? fromCard : fromResponse
+// Whether two entries say the same: the same percentage, and resets within SAME_RESET_MS of each
+// other (or neither has one)
+function sameFigure(a, b) {
+  if (a.percentUsed !== b.percentUsed) return false
+  if (a.resetsAt == null || b.resetsAt == null) return a.resetsAt == null && b.resetsAt == null
+  return Math.abs(Date.parse(a.resetsAt) - Date.parse(b.resetsAt)) < SAME_RESET_MS
 }
 
-// Publishes this session's reading when it is newer than the stored one, and shows the newer of
-// the two; while the card answers, shows the card's reading whatever is stored, since the band
-// is to match the app and a stored response reading may run ahead of the card. Read, compare, write: two sessions syncing at once may both write, and the later
-// write wins even if it is the older reading. That loses at most a moment's difference, and the
-// session holding the newer reading writes it again on its next sync (within a minute).
+// Whether two entries are the same in every field, the time and the source included
+function sameEntry(a, b) {
+  if (!a || !b) return !a && !b
+  return a.percentUsed === b.percentUsed && (a.resetsAt ?? null) === (b.resetsAt ?? null) && a.src === b.src && a.measuredAt === b.measuredAt && a.since === b.since
+}
+
+// The stored entries by kind; {} for a value that is not the store's shape (unset, or written by
+// something else). An entry that is not one is left out.
+function storedEntries(value) {
+  const entries = {}
+  const limits = value?.v === 1 ? value.limits : null
+  if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return entries
+  for (const [kind, raw] of Object.entries(limits)) {
+    const entry = raw && raw.kind === kind ? entryOf(raw, raw.src, raw.measuredAt, raw.since) : null
+    if (entry) entries[kind] = entry
+  }
+  return entries
+}
+
+// Chooses each kind's figures from the stored ones and this session's own (pick), publishes
+// them when they differ from the stored ones, and shows them. Read, compare, write: two sessions
+// syncing at once may both write, and the later write wins even if it is the older choice. That
+// loses at most a moment's difference: the session holding the newer figures writes them again on
+// its next sync (within a minute). A store that cannot be read is not written.
 async function sync($) {
-  const own = ownReading()
-  let stored = null
+  const now = await $.clock.now()
+  let stored = {}
+  let readable = true
   try {
-    stored = asReading(await $.store.get(STORE_KEY))
-  } catch {}
-  if (own && newer(own, stored) === own) {
+    stored = storedEntries(await $.store.get(STORE_KEY))
+  } catch {
+    readable = false
+  }
+  const chosen = {}
+  for (const kind of kindsOf(stored, own.card, own.measure, own.poll)) {
+    const candidates = [stored[kind], own.card[kind], own.measure[kind], own.poll[kind]]
+    chosen[kind] = candidates.reduce((x, c) => pick(x, c, now), null)
+  }
+  const kinds = Object.keys(chosen)
+  if (readable && kinds.some((k) => !sameEntry(chosen[k], stored[k]))) {
     try {
-      await $.store.set(STORE_KEY, own)
+      await $.store.set(STORE_KEY, { v: 1, limits: chosen })
     } catch {}
-    if (config.log && own !== logged) {
-      const reading = own
-      logged = reading
-      logQueue = logQueue.then(() => appendLog($, reading))
+    // A line when this session moved the shared figures to ones it has not logged yet
+    if (config.log && moved(stored, chosen) && moved(logged, chosen)) {
+      const figures = chosen
+      logged = figures
+      logQueue = logQueue.then(() => appendLog($, figures))
       await logQueue
     }
   }
-  shown = cardOk && fromCard ? fromCard : newer(own, stored)
+  shown = chosen
+}
+
+// Every kind among the given entry maps, the band's own kinds first
+function kindsOf(...maps) {
+  const kinds = new Set()
+  for (const map of maps) for (const kind of Object.keys(map)) kinds.add(kind)
+  return [...kinds].sort((a, b) => rank(a) - rank(b))
+}
+
+function rank(kind) {
+  const i = BAND_KINDS.indexOf(kind)
+  return i < 0 ? BAND_KINDS.length : i
+}
+
+// Whether some kind's figures in `to` are not in `from` or say otherwise
+function moved(from, to) {
+  return Object.values(to).some((e) => !from[e.kind] || !sameFigure(from[e.kind], e))
+}
+
+// Which of two entries of a kind to show: x the one chosen so far, c the next candidate. A
+// window whose reset passed loses to one that has not.
+function pick(x, c, now) {
+  if (!x) return c ?? null
+  if (!c) return x
+  const xGone = isPast(x, now)
+  const cGone = isPast(c, now)
+  if (xGone !== cGone) return xGone ? c : x
+  if (xGone) return c.measuredAt > x.measuredAt ? c : x
+  return beats(c, x, now) ? c : x
+}
+
+// Whether candidate c replaces x, both windows still running. By source, then by time; the
+// percentage decides only where a source may lag (the lag guards below):
+// - a card read within CARD_FRESH_MS is the app's current figure and is not replaced but by a
+//   newer card; a card wins over anything older, whatever its percentage
+// - a measure wins over an older measure whatever its percentage, and over any poll; over an
+//   older card only when its figures moved after the card was read and are not behind it (a
+//   response lags the card: one still giving what it gave before the card's read, such as the
+//   old percentage just after an early reset, is that lag), or once it is MEASURE_LAG_MS newer
+// - a poll may be any age however late it was read, so it is used only where there is nothing
+//   else, or over an older poll it is not behind
+function beats(c, x, now) {
+  if (c.src === 'card' && x.src === 'card') return c.measuredAt >= x.measuredAt
+  if (x.src === 'card' && now - x.measuredAt <= CARD_FRESH_MS) return false
+  if (c.src === 'poll') return x.src === 'poll' && c.measuredAt > x.measuredAt && !isBehind(c, x)
+  if (x.src === 'poll') return true
+  if (c.src === 'card' && now - c.measuredAt <= CARD_FRESH_MS) return true
+  // A tie between two of one source goes to the candidate: this session's own read is taken
+  // after the stored one
+  if (c.src === x.src && c.measuredAt === x.measuredAt) return true
+  if (c.measuredAt <= x.measuredAt) return false
+  if (c.src === 'measure' && x.src === 'card') {
+    const movedSince = (c.since ?? c.measuredAt) > x.measuredAt
+    return (movedSince && !isBehind(c, x)) || c.measuredAt - x.measuredAt > MEASURE_LAG_MS
+  }
+  return true
+}
+
+// Whether a's window resets before b's, or is the same window used less
+function isBehind(a, b) {
+  if (a.resetsAt == null || b.resetsAt == null) return false
+  const gap = Date.parse(b.resetsAt) - Date.parse(a.resetsAt)
+  if (gap > SAME_WINDOW_MS) return true
+  return Math.abs(gap) <= SAME_WINDOW_MS && a.percentUsed < b.percentUsed
+}
+
+function isPast(entry, now) {
+  return entry.resetsAt != null && Date.parse(entry.resetsAt) <= now
+}
+
+// The kinds the band shows: 5h and 7d always, then any other kind with figures
+function shownKinds() {
+  return [...BAND_KINDS, ...Object.keys(shown).filter((k) => !BAND_KINDS.includes(k))]
+}
+
+// What an entry shows at `now`: its percentage and reset time (ms), or 0 and none once the reset
+// passed; nothing for no entry
+function figureAt(entry, now) {
+  if (!entry) return { used: undefined, resetsAt: null }
+  if (isPast(entry, now)) return { used: 0, resetsAt: null, isReset: true }
+  return { used: entry.percentUsed, resetsAt: entry.resetsAt == null ? null : Date.parse(entry.resetsAt) }
+}
+
+// The band's clock: when the oldest of the shown figures was read, so it tells how current all of
+// them are; null with no figures
+function stampOf(entries) {
+  const times = Object.values(entries).map((e) => e.measuredAt)
+  return times.length > 0 ? clockText(Math.min(...times)) : null
+}
+
+// The usage tool's answer: the band's figures as JSON
+async function usageText($) {
+  const now = await $.clock.now()
+  const limits = {}
+  for (const kind of shownKinds()) {
+    const entry = shown[kind]
+    const { used, resetsAt, isReset } = figureAt(entry, now)
+    limits[kind] = {
+      percentUsed: used ?? null,
+      resetsAt: resetsAt == null ? null : entry.resetsAt,
+      resetsIn: resetsAt == null ? null : untilReset(resetsAt - now),
+      src: entry?.src ?? null,
+      measuredAt: entry ? new Date(entry.measuredAt).toISOString() : null,
+      ...(isReset ? { resetAfterMeasured: true } : {}),
+    }
+  }
+  const percent = context?.percent
+  return JSON.stringify({ now: new Date(now).toISOString(), limits, context: { percentUsed: typeof percent === 'number' ? percent : null } }, null, 2)
 }
 
 // register()'s options; a value of the wrong type keeps the default
@@ -363,11 +550,11 @@ function configOf(options) {
   }
 }
 
-// Appends one line for `reading` to the day's file. $.fs has no append, so the day's file is
-// read whole and written back. Never throws: a failure shows one toast per session at most.
-// Two sessions appending at the same moment could lose a line; only the session holding a newer
-// reading writes, so that takes two new readings within one read and write.
-async function appendLog($, reading) {
+// Appends one line for `figures` (entries by kind) to the day's file. $.fs has no append, so the
+// day's file is read whole and written back. Never throws: a failure shows one toast per session
+// at most. Two sessions appending at the same moment could lose a line; only the session moving
+// the shared figures writes, so that takes two changes within one read and write.
+async function appendLog($, figures) {
   try {
     const now = await $.clock.now()
     const dir = await logDirPath($)
@@ -380,7 +567,7 @@ async function appendLog($, reading) {
     // A file that exists but cannot be read is left alone rather than overwritten
     if (await $.fs.exists(path)) text = await $.fs.read(path)
     if (text !== '' && !text.endsWith('\n')) text += '\n'
-    await $.fs.write(path, text + logLine(reading, now) + '\n')
+    await $.fs.write(path, text + logLine(figures, now) + '\n')
   } catch (error) {
     warnLog($, 'usage-band: 使用率の記録を書けませんでした（' + String(error?.message ?? error) + '）')
   }
@@ -411,44 +598,18 @@ function logFileName(ms) {
   return 'usage-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '.jsonl'
 }
 
-// One JSON object: ts (when written), src (where the figures came from: 'card' or 'response')
-// and, per window kind, the raw percentage and reset time
-function logLine(reading, now) {
-  const line = { ts: new Date(now).toISOString(), src: reading.src ?? 'response' }
-  for (const limit of reading.rateLimits) {
-    line[limit.kind] = { used: limit.percentUsed, resets_at: limit.resetsAt ?? null }
+// One JSON object: ts (when written), src (where the figures came from: 'card', 'measure' or
+// 'poll'; 'mixed' when the kinds came from different sources, each kind then carrying its own
+// src) and, per window kind, the raw percentage and reset time
+function logLine(figures, now) {
+  const entries = Object.values(figures)
+  const srcs = [...new Set(entries.map((e) => e.src))]
+  const mixed = srcs.length > 1
+  const line = { ts: new Date(now).toISOString(), src: mixed ? 'mixed' : srcs[0] }
+  for (const e of entries) {
+    line[e.kind] = { used: e.percentUsed, resets_at: e.resetsAt ?? null, ...(mixed ? { src: e.src } : {}) }
   }
   return JSON.stringify(line)
-}
-
-// A stored value as a reading, or null when it is not one (unset, or written by something else)
-function asReading(value) {
-  if (!value || !Array.isArray(value.rateLimits) || typeof value.measuredAt !== 'number') return null
-  return value
-}
-
-// The newer of two readings; b when they tie. The figures decide first: a percentage never falls
-// within a window, so a reading behind the other is older whatever its time says (a stale reading
-// stamped late, such as the one a re-fired session.start takes in an idle session). The time
-// decides otherwise.
-function newer(a, b) {
-  if (!a) return b
-  if (!b) return a
-  const aBehind = isBehind(a.rateLimits, b.rateLimits)
-  const bBehind = isBehind(b.rateLimits, a.rateLimits)
-  if (aBehind !== bBehind) return aBehind ? b : a
-  return a.measuredAt > b.measuredAt ? a : b
-}
-
-// Whether some window in a is an earlier window than in b, or the same window used less
-function isBehind(a, b) {
-  return a.some((x) => {
-    const y = b.find((l) => l.kind === x.kind)
-    if (!y || x.resetsAt == null || y.resetsAt == null) return false
-    const gap = Date.parse(y.resetsAt) - Date.parse(x.resetsAt)
-    if (gap > SAME_WINDOW_MS) return true
-    return Math.abs(gap) <= SAME_WINDOW_MS && x.percentUsed < y.percentUsed
-  })
 }
 
 function statusOf(used) {
