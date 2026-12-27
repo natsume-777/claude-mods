@@ -11,6 +11,11 @@
       "description": "Shows context, 5-hour and weekly limit usage in the band above the prompt"
     },
     {
+      "name": "usage-reader",
+      "source": "./plugins/usage-reader",
+      "description": "Gives Claude a tool that reads your 5-hour and weekly limit usage"
+    },
+    {
       "name": "ui-sampler",
       "source": "./plugins/ui-sampler",
       "description": "A labelled catalog of every place a mod can draw, every API it can call and every value it can read"

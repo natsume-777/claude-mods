@@ -1,0 +1,6 @@
+{
+  "name": "usage-reader",
+  "version": "0.1.0",
+  "description": "Gives Claude a tool that reads your 5-hour and weekly limit usage",
+  "author": { "name": "Natsume777" }
+}
